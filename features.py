@@ -29,5 +29,7 @@ def build_features(subscribers, recharges, *, snapshot=SNAPSHOT):
         features[column] = features["subscriber_id"].map(count).fillna(0).astype(int)
     successful = history.loc[history["status"].eq("success")]
     last_success = successful.groupby("subscriber_id")["recharge_date"].max()
-    features["recency_days"] = (snapshot - features["subscriber_id"].map(last_success)).dt.days
+    # Reindex preserves the datetime dtype even when no subscriber has a success.
+    last_dates = last_success.reindex(features["subscriber_id"]).array
+    features["recency_days"] = (snapshot - pd.Series(last_dates, index=features.index)).dt.days
     return features

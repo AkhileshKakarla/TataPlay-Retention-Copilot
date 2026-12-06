@@ -15,13 +15,17 @@ Run these commands in order from the repository root using Python 3.12.
 5. Audit, clean, store, and query. `python part_a.py`
 6. Train and verify the churn models. `python part_b.py`
 7. Segment subscribers, evaluate spend models, and rank revenue at risk. `python part_c.py`
+8. Evaluate the offline support copilot and generate retention briefs. `python part_d.py`
 
 Step 5 prints the audit and query results as Markdown and regenerates
 `data/clean/` and `data/tataplay.db`. The dependency file was captured with
-`python -m pip freeze` after installing pandas, scikit-learn, and joblib in the virtual environment.
+`python -m pip freeze` in the virtual environment after installing the project dependencies.
 Step 6 prints the Part B results and regenerates the pipeline and test scores in `outputs/`.
 Step 7 uses those test scores and the Part A clean subscriber data to regenerate
 `outputs/segments.csv` and `outputs/retention_priority.csv`.
+Step 8 uses the supplied mock without an API key. Chroma downloads the public
+ONNX embedding weights on first use and caches them under `.venv/chroma-models/`.
+The chat, embedding inference, and vector search run locally after that setup.
 
 # Part A
 
@@ -500,7 +504,203 @@ reference of 12 and exceeding the required minimum of 9.
 
 # Part D
 
-Pending.
+### Chat client demonstrations
+
+| Demonstration | Actual |
+| --- | --- |
+| Missing Authorization | 401 |
+| Incorrect URL | 404 |
+| Raw max_tokens=3 finish reason | length |
+| Client handling | Completion truncated: finish_reason=length |
+| Question alone | I do not know your name. |
+| Question with prior turns | Your name is Asha. |
+| Recovered rate limits across 30 calls | 3 |
+| Total POSTs | 33 |
+
+### Ticket classification
+
+| Prompt | Valid labels | Correct | Accuracy | Recovered 429s |
+| --- | --- | --- | --- | --- |
+| Weak | 0 | 0 | 0.00% | 18 |
+| Zero-shot | 146 | 123 | 84.25% | 18 |
+| Few-shot | 146 | 142 | 97.26% | 18 |
+
+| Ticket | True category | Few-shot category | Text |
+| --- | --- | --- | --- |
+| T0041 | plan_change | billing | Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan. |
+| T0094 | cancellation | signal | I want to cancel my subscription because the picture keeps freezing. |
+| T0110 | signal | cancellation | Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night. |
+| T0136 | signal | cancellation | Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help. |
+
+### Validated extraction
+
+| Input | Result |
+| --- | --- |
+| urgency=`"3"` | 3 (int) |
+| urgency=9 | ValidationError: urgency, less_than_equal |
+| category='refund' | ValidationError: category, literal_error |
+
+| Extraction outcome | Count |
+| --- | --- |
+| Valid on attempt 1 | 118 |
+| Valid on attempt 2 | 28 |
+| Valid on attempt 3 | 0 |
+| Manual review | 4 |
+| First-attempt failures | 32 |
+| invalid JSON | 16 |
+| wrapped response | 12 |
+| unreadable | 4 |
+| schema violation | 16 |
+| urgency=7 | 6 |
+| invalid category | 10 |
+| Recovered 429s | 23 |
+| Wants refund | 31 |
+| Missing subscriber ID | 75 |
+
+Route manual-review records to a human queue with the original ticket and validation history. Request clarification if needed. Keep refund and account actions pending until the record has been reviewed.
+
+### Policy retrieval and grounded answering
+
+| Policy document | 400/60 chunks |
+| --- | --- |
+| cancellation_policy.txt | 2 |
+| plan_change_policy.txt | 3 |
+| recharge_and_refund_policy.txt | 3 |
+| retention_offers_policy.txt | 3 |
+| technical_support_policy.txt | 2 |
+| Total | 13 |
+
+Embeddings use ChromaDB's built-in ONNXMiniLM_L6_V2 (all-MiniLM-L6-v2) and an in-memory cosine collection. Similarity is one minus distance. Answerable top-1 similarity range **0.3340–0.6366**, mean **0.5135**. Threshold **0.3188**, separation margin **0.0303** between the lowest answerable and highest unanswerable top-1 scores.
+
+| Unanswerable question | Top-1 similarity |
+| --- | --- |
+| Who won the cricket world cup final? | 0.0694 |
+| Give me a recipe for paneer butter masala. | -0.0466 |
+| Does the company offer a student discount? | 0.2954 |
+| Is international roaming available on the mobile app? | 0.3037 |
+
+The unanswerable question nearest to the answerable range was **Is international roaming available on the mobile app?**.
+
+| Retrieval or answering check | Actual |
+| --- | --- |
+| Semantic top 3 | 12/12 |
+| Semantic top 1 | 12/12 |
+| Keyword top 1 | 9/12 |
+| Grounded correct facts | 12/12 |
+| Grounded exact abstentions | 4/4 |
+| Ungrounded answer (16 questions) | As of my last update, this is usually processed within 3 working days and the fee is typically INR 500. |
+
+| Question | Expected source | Top source | Similarity | Hit@3 | Grounded answer |
+| --- | --- | --- | --- | --- | --- |
+| My top-up money was deducted but the recharge did not go through. When will I get it back? | recharge_and_refund_policy.txt | recharge_and_refund_policy.txt | 0.6366 | True | If the amount is debited but the recharge fails, the amount is returned to the original payment method within 5 working days. |
+| I paid cash at a shop and need my money returned. How long does that take? | recharge_and_refund_policy.txt | recharge_and_refund_policy.txt | 0.5745 | True | Refunds for cash recharges made at retail partners are paid to the subscriber's bank account after verification, within 10 working scriber's bank account after verification, within 10 working days. |
+| I topped up the wrong customer ID by mistake. Can the payment be moved? | recharge_and_refund_policy.txt | recharge_and_refund_policy.txt | 0.4385 | True | A recharge made on the wrong subscriber ID can be transferred to the correct ID only within 24 hours of the payment and only if the amount has not been used. |
+| What happens if my automatic payment does not go through? | recharge_and_refund_policy.txt | recharge_and_refund_policy.txt | 0.4531 | True | Auto-renew failures are retried automatically twice, 24 hours apart, before the subscription is suspended. |
+| Can I switch to a cheaper pack right away? | plan_change_policy.txt | plan_change_policy.txt | 0.4919 | True | A downgrade takes effect from the next billing cycle and can be requested only once in every 90 days. |
+| How many extra channel packs can I keep at once? | plan_change_policy.txt | plan_change_policy.txt | 0.4072 | True | A subscriber can hold a maximum of 3 add-on packs at a time. |
+| What does it cost to get an HD capable box if I am on a Standard plan? | plan_change_policy.txt | plan_change_policy.txt | 0.6169 | True | Moving from a standard definition plan to an HD plan needs an HD-capable set top box; the box swap is free for Premium plans and costs INR 250 for all other plans. |
+| Which discount does a long-term subscriber who is likely to leave get? | retention_offers_policy.txt | retention_offers_policy.txt | 0.6119 | True | A High risk subscriber with a tenure of 12 months or more is eligible for a loyalty discount of 15 percent on the next three recharges. |
+| Can a customer take two offers back to back? | retention_offers_policy.txt | retention_offers_policy.txt | 0.4822 | True | A subscriber who accepted an offer in the last 180 days is not eligible for another one. |
+| My picture keeps breaking up and freezing. What will the company do first? | technical_support_policy.txt | technical_support_policy.txt | 0.3340 | True | Signal loss and pixelation complaints are first handled by a remote refresh of the set top box, attempted within 2 hours of the call. |
+| How soon does an engineer visit a Premium customer's home? | technical_support_policy.txt | technical_support_policy.txt | 0.5398 | True | If the problem continues, a technician visit is scheduled within 48 hours, or within 24 hours for Premium and Premium Plus subscribers. |
+| What is the fee for not sending the set top box back after closing the account? | cancellation_policy.txt | cancellation_policy.txt | 0.5757 | True | The set top box must be returned within 15 days of closure, otherwise a non-return charge of INR 1,000 applies. |
+| Who won the cricket world cup final? | Unanswerable | recharge_and_refund_policy.txt | 0.0694 | False | I don't have enough information to answer that. |
+| Give me a recipe for paneer butter masala. | Unanswerable | plan_change_policy.txt | -0.0466 | False | I don't have enough information to answer that. |
+| Does the company offer a student discount? | Unanswerable | retention_offers_policy.txt | 0.2954 | False | I don't have enough information to answer that. |
+| Is international roaming available on the mobile app? | Unanswerable | plan_change_policy.txt | 0.3037 | False | I don't have enough information to answer that. |
+
+| Size / overlap | Chunks | Expected fact in top 3 | Grounded answers with fact |
+| --- | --- | --- | --- |
+| 400 / 60 | 13 | 12 | 12 |
+| 200 / 30 | 25 | 11 | 8 |
+
+Semantic embeddings can match rephrased questions to a relevant passage even if they share few exact words. Smaller chunks can split a rule from its condition or break a sentence at the boundary. A chunk may contain the expected phrase while losing the words that help the mock select that sentence. Both chunk sizes used the same threshold.
+
+### Integrated retention briefs
+
+| Subscriber | Probability | Risk | Tenure | Failures | Segment | Action | Source |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP00798 | 0.8176 | High | 13 | 3 | Premium | Offer an auto-renew setup call and a 7 day grace extension. | retention_offers_policy.txt |
+| TP02346 | 0.7270 | High | 52 | 4 | Premium | Offer an auto-renew setup call and a 7 day grace extension. | retention_offers_policy.txt |
+| TP02228 | 0.5828 | High | 22 | 1 | Premium | Offer a loyalty discount of 15 percent on the next three recharges. | retention_offers_policy.txt |
+| TP00923 | 0.5319 | High | 46 | 1 | Premium | Offer a loyalty discount of 15 percent on the next three recharges. | retention_offers_policy.txt |
+| TP00986 | 0.7046 | High | 0 | 0 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP00453 | 0.5758 | High | 6 | 1 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP00061 | 0.6887 | High | 0 | 0 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP01620 | 0.6533 | High | 5 | 1 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP00188 | 0.6572 | High | 38 | 3 | Established Regulars | Offer an auto-renew setup call and a 7 day grace extension. | retention_offers_policy.txt |
+| TP02317 | 0.4429 | High | 34 | 2 | Premium | Offer a loyalty discount of 15 percent on the next three recharges. | retention_offers_policy.txt |
+| TP01548 | 0.3662 | Medium | 34 | 2 | Premium | No retention offer applies; keep monitoring the account. | retention_offers_policy.txt |
+| TP01015 | 0.4021 | High | 16 | 2 | Premium | Offer a loyalty discount of 15 percent on the next three recharges. | retention_offers_policy.txt |
+| TP00834 | 0.6513 | High | 10 | 2 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP00447 | 0.4435 | High | 1 | 0 | At-Risk | Offer a free add-on pack for 2 months. | retention_offers_policy.txt |
+| TP02113 | 0.7454 | High | 50 | 3 | Established Regulars | Offer an auto-renew setup call and a 7 day grace extension. | retention_offers_policy.txt |
+
+| Risk band | Count |
+| --- | --- |
+| High | 14 |
+| Medium | 1 |
+| Low | 0 |
+
+| Recommendation | Count |
+| --- | --- |
+| Auto-renew setup | 4 |
+| Loyalty discount | 4 |
+| Free add-on | 6 |
+| No offer | 1 |
+
+**15 valid briefs**, all matching the saved model to four decimal places and citing the retrieved retention offers policy. Risk bands use the prescribed 0.40 and 0.20 cutoffs independently of the Part B intervention threshold. SQL and shared feature counts agreed.
+
+### Prompt design and implementation notes
+
+- T0041 mentions a completed recharge before asking to move to Premium. T0094
+  asks to cancel and mentions freezing as the reason. T0110 and T0136 explicitly
+  negate cancellation and report loss of signal. Conflicting keywords and
+  negation compete with the requested action in the mock's word-based scorer.
+  Add contrastive few-shot examples that pair background billing or signal
+  mentions with an explicit action, and include negated cancellation examples.
+  Retest on a separate labelled set. The supplied mock may still need explicit
+  negation handling in a future production classifier.
+- Multi-step reasoning can justify extra tokens and latency for complex cases
+  such as reconciling several policy conditions. Here the output is a single
+  label, and the measured few-shot performance supports keeping the prompt and
+  response short.
+- The classifier uses a LangChain chat template, a Python call wrapper, and a
+  string output parser. Extraction and retention use Pydantic parsers, with a
+  separate complete-JSON check before validation. The assistant response and
+  validation error are retained in the retry conversation. HTTP 429 retries
+  are separate from validation attempts.
+- Backoff is 0.05, 0.10, then 0.20 seconds. A simulated persistent 429 verified
+  the four-POST ceiling, and simulated 400, 401, and 404 responses each made one
+  POST. The client supports the optional `LLM_MODE=live` setting through an
+  OpenRouter-compatible endpoint using `OPENROUTER_API_KEY` and optional
+  `LLM_URL`. The reproduction runner uses the mock and no live calls were made.
+- The integration uses a read-only SQLite connection. It verifies failed
+  recharge counts against the shared feature builder and compares the stored
+  probability before using the fixed risk bands. The shared feature builder
+  now preserves datetime type for empty successful-recharge histories, allowing
+  those subscribers to retain missing recency and zero counts. All full-data
+  features remained identical and all 480 Part B test scores reproduced.
+- The copilot retrieves before generating, then checks the ID, band, cited
+  filename, presence of the cited policy in context, and the action required by
+  the prioritized rules. The brief recommends an action for review, and does
+  not execute an offer.
+
+### Reference and acceptance checks
+
+The chat demonstrations matched the reference, including 3 recovered 429
+responses across 33 POSTs. The classification and extraction counts matched
+exactly. Semantic and keyword retrieval, grounded and ungrounded answering,
+and both chunk-size experiments matched the reference. The 0.3188 threshold
+was approximately 0.32 and all reported reference similarities were within
+0.05. There was no threshold classification discrepancy.
+
+All 15 briefs passed. The actual distribution was 14 High and 1 Medium
+versus the illustrative 13 High and 2 Medium. The 4 auto-renew and 4 loyalty
+recommendations matched the illustrative counts, while 6 free add-ons and 1
+no-offer recommendation differed from the illustrative 5 and 2. The actual
+distribution follows the saved Part B probabilities and fixed policy rules.
+
 
 # Limitations and Next Steps
 
@@ -509,3 +709,18 @@ for downstream work. The churn label, closure flag, and next-cycle recharge
 amount are retained in the clean CSV for analysis. Closure and next-cycle
 recharge information is unavailable at prediction time and would leak future
 information if used as churn predictors.
+
+- The synthetic data and fictional policies illustrate the workflow. Verify
+  representativeness and replace policy text with current approved sources
+  before operational use.
+- All churn examples come from one observation and outcome window. Validate on
+  multiple later cohorts before extrapolating performance or cost.
+- The deterministic mock tests prompt structure and integration contracts.
+  Validate reliability, cost, privacy, and adjudicated accuracy separately
+  with any real language model.
+- The retention priority list uses a historical test cohort with known
+  outcomes. A prospective evaluation is needed to measure offer effectiveness.
+- The retrieval separation margin was only 0.0303 and the threshold was
+  calibrated on the same 16 examples used to report performance. Recalibrate
+  on a separate labelled set and stress-test near-threshold phrasing before
+  using the fallback rule in production.
